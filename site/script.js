@@ -687,7 +687,7 @@ function isMostlyCyrillic(s){
    Как это работает:
    • Кэш хранится не только в памяти, но и в localStorage: переведённое один раз больше не запрашивается
      (после перезапуска лаунчера описания сразу русские, без сотен новых запросов).
-   • Описания с экрана переводятся пачками: до 8 коротких текстов в одном запросе, вместо одного запроса на карточку.
+   • Описания переводятся порциями: до 4 коротких текстов в одном запросе, вместо одного запроса на карточку.
      Так бесплатный сервис не отвечает 429, как раньше при листании страниц.
    • Если первый сервис отказал, пробуются запасные (Google Translate из расширения Chrome, затем MyMemory).
    • Карточки, которые видны на экране, переводятся первыми; ушедшие со страницы пропускаются.
@@ -712,7 +712,8 @@ class Translator {
   static #STORE = "modmatrix:trcache1";
   static #MAX_ENTRIES = 3000;
   static #MAX_CHARS = 1500000;
-  static #BATCH_ITEMS = 8;
+  static #FIRST_ITEMS = 3;             // первые порции маленькие (по 3): первые карточки на экране переводятся почти сразу
+  static #BATCH_ITEMS = 5;             // дальше порции по 5: готовая порция сразу показывается на странице, не дожидаясь остальных
   static #BATCH_CHARS = 1500;
   static #SINGLE_MAX = 4500;           // текст длиннее режем на части по предложениям
 
@@ -721,7 +722,10 @@ class Translator {
   #waiting = new Map();        // ключ -> общий промис, чтобы одинаковый текст не уходил дважды
   #queue = [];
   #active = 0;
-  #max = 3;                    // одновременных запросов (каждый несёт до 8 текстов); вся страница переводится сразу, видимые карточки первыми
+  #max = 3;                    // одновременных порций (по 3-5 описаний): страница переводится поэтапно, видимые карточки первыми
+  #activeBg = 0;               // фоновых порций в работе (не больше одной: фон не мешает карточкам на экране)
+  static #BG_ITEMS = 10;               // фоновые порции крупнее: за ними никто не ждёт
+  #burst = 0;                  // сколько порций отправлено с начала текущей «волны» (когда очередь пуста, счётчик обнуляется)
   #cooldownUntil = 0;
   #timer = null;
   #saveTimer = null;
@@ -787,7 +791,7 @@ class Translator {
 
   /* stale: функция «результат уже не нужен» (карточка исчезла), тогда запрос не отправляется;
      node: элемент, куда пойдёт перевод (видимые на экране переводятся первыми) */
-  translate(text, lang, stale, node){
+  translate(text, lang, stale, node, bg){
     if(!text || !lang) return Promise.resolve(text);
     const src = this.#norm(text);
     if(!src) return Promise.resolve(text);
@@ -799,10 +803,30 @@ class Translator {
     const failed = this.#failedAt.get(key);
     if(failed && Date.now() - failed < 3000) return Promise.resolve(text);
     return new Promise(resolve => {
-      this.#queue.push({ key, text: src, original: text, lang, stale, node, resolve });
+      this.#queue.push({ key, text: src, original: text, lang, stale, node, bg: !!bg, resolve });
       // карточки страницы создаются подряд: даём им набраться в очередь, чтобы уйти одной пачкой
       if(!this.#soon) this.#soon = setTimeout(() => { this.#soon = null; this.#pump(); }, 40);
     });
+  }
+
+  /* Подготовка в фоне: переводит тексты, которые ещё не показаны (например, следующая страница каталога),
+     и складывает их в кэш. Когда страница откроется, карточки берут готовый перевод мгновенно.
+     Фон идёт после карточек на экране и не больше одной порции за раз; если сервисы «отдыхают», ничего не делает. */
+  prefetch(texts, lang){
+    if(!lang || this.resting()) return;
+    const seen = new Set();
+    for(const t of texts){
+      if(!t) continue;
+      const src = this.#norm(t);
+      if(!src || seen.has(src)) continue;
+      seen.add(src);
+      if(lang === "ru" && isMostlyCyrillic(src)) continue;
+      const key = this.#key(src, lang);
+      if(this.#cache.has(key) || this.#waiting.has(key)) continue;
+      const failed = this.#failedAt.get(key);
+      if(failed && Date.now() - failed < 60000) continue;
+      this.translate(src, lang, null, null, true);
+    }
   }
 
   #onScreen(node){
@@ -816,34 +840,42 @@ class Translator {
     clearTimeout(this.#timer); this.#timer = null;
     const wait = this.#cooldownUntil - Date.now();
     if(wait > 0){ this.#timer = setTimeout(() => this.#pump(), wait + 20); return; }
+    if(!this.#active && !this.#queue.length) this.#burst = 0;
     while(this.#active < this.#max && this.#queue.length){
-      const batch = this.#takeBatch();
+      const batch = this.#takeBatch(this.#activeBg < 1);
       if(!batch.length) break;
+      const bg = !!batch[0].bg;
+      if(bg) this.#activeBg++; else this.#burst++;
       this.#active++;
       this.#translateBatch(batch).catch(()=>{}).finally(() => {
+        if(bg) this.#activeBg--;
         for(const j of batch){ if(this.#waiting.get(j.key)){ this.#failedAt.set(j.key, Date.now()); this.#waiting.delete(j.key); j.settle(j.original); } }
         this.#active--; this.#pump();
       });
     }
   }
 
-  #takeBatch(){
-    // те, что на экране, идут первыми
+  #takeBatch(allowBg = true){
+    // сначала те, что на экране, затем остальные карточки, и в самом конце фоновая подготовка (следующая страница)
     const vis = new Map();
-    for(const j of this.#queue) vis.set(j, this.#onScreen(j.node) ? 1 : 0);
+    for(const j of this.#queue) vis.set(j, j.bg ? -1 : this.#onScreen(j.node) ? 1 : 0);
     this.#queue.sort((a, b) => vis.get(b) - vis.get(a));
+    if(!allowBg && this.#queue.length && this.#queue[0].bg) return [];
     const batch = [];
-    let size = 0, lang = null;
-    while(this.#queue.length && batch.length < Translator.#BATCH_ITEMS){
+    let size = 0, lang = null, bgBatch = null;
+    const limit = () => bgBatch ? Translator.#BG_ITEMS
+      : (this.#burst < this.#max ? Translator.#FIRST_ITEMS : Translator.#BATCH_ITEMS);   // первая волна из 3 пачек по 3, дальше по 5
+    while(this.#queue.length && batch.length < limit()){
       const job = this.#queue[0];
       if(job.stale && job.stale()){ this.#queue.shift(); job.resolve(job.original); continue; }   // страницу уже сменили
       if(this.#cache.has(job.key)){ this.#queue.shift(); job.resolve(this.#cache.get(job.key)); continue; }
       if(this.#waiting.has(job.key)){ this.#queue.shift(); this.#waiting.get(job.key).then(job.resolve); continue; }
       if(lang && job.lang !== lang) break;                       // в одном запросе один язык
+      if(batch.length && !!job.bg !== bgBatch) break;            // фоновые и обычные тексты не смешиваем
       if(job.text.length > 600 && batch.length) break;            // длинные тексты идут отдельным запросом
       if(batch.length && size + job.text.length > Translator.#BATCH_CHARS) break;
       this.#queue.shift();
-      lang = job.lang; size += job.text.length;
+      lang = job.lang; size += job.text.length; bgBatch = !!job.bg;
       const d = new Promise(r => { job.settle = r; });
       this.#waiting.set(job.key, d);
       d.then(job.resolve);
@@ -1077,6 +1109,9 @@ class Translator {
     return t;
   }
 }
+const prefetchTranslations = items => {
+  try{ const lang = getLang(); if(lang) Translator.getInstance().prefetch(items.map(m=> m && m.desc), lang); }catch(e){ /* подготовка не критична */ }
+};
 const translateText = (text, lang, stale, node)=> Translator.getInstance().translate(text, lang, stale, node);
 let translateEpoch = 0;   // растёт при каждой новой отрисовке страницы: карточки прошлой отрисовки уже не нужны
 const RETRY_DELAYS = [3000, 6000, 10000, 15000, 30000, 45000, 60000, 60000, 60000, 60000];   // паузы между повторами для карточки на экране
@@ -2314,6 +2349,8 @@ async function loadCatalog({keepPage=false} = {}){
     else hideBanner();
     catalog.items = sortItems(mergeAll(raw).map(ensureShape), catalog.sort);
     renderCatalogGrid();
+    prefetchTranslations(catalog.items);     // на случай карточек за пределами экрана: переведутся в фоне, пока вы смотрите страницу
+    prefetchNextPage(keys, params, signal, def);
   }catch(err){
     if(err.name === "AbortError") return;
     catalog.offline = true;
@@ -2324,6 +2361,26 @@ async function loadCatalog({keepPage=false} = {}){
     showBanner(`<b>Не получилось загрузить актуальные данные</b>${isRes ? "Проверьте подключение к интернету и попробуйте ещё раз." : "Показан ограниченный офлайн-список без счётчиков. Попробуйте обновить страницу позже."}
       <details><summary>Технические детали</summary>${keys.join(", ")}: ${err.message}</details>`);
   }
+}
+
+/* Следующая страница каталога готовится заранее: пока вы смотрите текущую, её описания переводятся в фоне.
+   Нажали «Вперёд» (или листаете дальше) и карточки сразу на русском, без ожидания. Запрос тот же, что отправит сама страница. */
+let nextPrefetchTimer = null;
+function prefetchNextPage(keys, params, signal, def){
+  clearTimeout(nextPrefetchTimer);
+  if(!getLang() || catalog.offline) return;
+  const hasNext = catalog.pageBase != null ? catalog.offset + PAGE_SIZE < Math.min(catalog.pageBase, 10000) : !catalog.exhausted;
+  if(!hasNext) return;
+  nextPrefetchTimer = setTimeout(async ()=>{
+    if(signal.aborted || catController?.signal !== signal) return;   // за это время страницу уже сменили
+    try{
+      const nextSignal = signal;   // отменится вместе с обычным запросом каталога
+      const {raw, anyOk} = await fetchSources(keys, {...params, offset: catalog.offset + PAGE_SIZE, signal: nextSignal});
+      if(!anyOk || signal.aborted) return;
+      raw.forEach(r=> r.kind = def.kind);
+      prefetchTranslations(mergeAll(raw).map(ensureShape));
+    }catch(e){ /* подготовка не критична */ }
+  }, 1500);
 }
 
 function updateResetBtn(){

@@ -329,7 +329,7 @@ function registerIpc() {
   const trWeb = async (to, list) => {
     const out = new Array(list.length); let next = 0;
     const worker = async () => { while (next < list.length) { const i = next++; out[i] = await trWebLine(to, list[i]); } };
-    await Promise.all(Array.from({ length: Math.min(3, list.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
     return out;
   };
 
