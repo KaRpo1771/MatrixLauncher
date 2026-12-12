@@ -15,6 +15,7 @@ const { pipeline } = require('stream/promises');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const { AsyncLocalStorage } = require('async_hooks');
+const { netFetch } = require('./netfetch');
 
 const UA = 'ModMatrix-Launcher/1.0 (+https://modmatrix.app)';
 const OS = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'osx' : 'linux';
@@ -119,13 +120,13 @@ function lineFeeder(onLine, enc) {
 
 /* ---------- сеть и файлы ---------- */
 async function fetchJson(url, opts = {}) {
-  const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json' }, ...opts });
+  const r = await netFetch(url, { headers: { 'User-Agent': UA, Accept: 'application/json' }, ...opts });
   if (!r.ok) throw new Error(`${r.status} при запросе ${url}`);
   return r.json();
 }
 
 async function fetchText(url) {
-  const r = await fetch(url, { headers: { 'User-Agent': UA } });
+  const r = await netFetch(url, { headers: { 'User-Agent': UA } });
   if (!r.ok) throw new Error(`${r.status} при запросе ${url}`);
   return r.text();
 }
@@ -256,7 +257,7 @@ async function download(url, dest, o = {}) {
       arm();
       const headers = { 'User-Agent': UA };
       if (start > 0) headers.Range = `bytes=${start}-`;
-      const r = await fetch(url, { headers, signal: ctrl.signal });
+      const r = await netFetch(url, { headers, signal: ctrl.signal }, { retries: 0 });   // повторы делает цикл выше (с докачкой)
       if (r.status === 416) { await fsp.rm(tmp, { force: true }); throw new Error('Докачка не удалась, начинаю заново'); }
       if (!r.ok) throw new Error(`${r.status} ${url}`);
       const append = start > 0 && r.status === 206;     // сервер не поддержал докачку, пишем заново
@@ -416,12 +417,50 @@ async function extractNatives(libs, nativesDir) {
 }
 
 /* ---------- версии Minecraft ---------- */
-let manifestCache = null;
+/* ---------- кэш списков версий ----------
+   Манифест Mojang, списки Forge, NeoForge, Fabric и Quilt раньше качались заново при каждом открытии «Создать экземпляр»,
+   причём без таймаута: один медленный сервер задерживал весь список. Теперь ответы лежат ещё и на диске (папка meta-cache):
+   свежие отдаются сразу, устаревшие (до 14 дней) тоже сразу, а обновляются в фоне. Сбой сети не ломает список, если он уже был. */
+const META_STALE_MAX = 14 * 24 * 3600 * 1000;
+const metaInflight = new Map();
+async function metaFetch(url, asText) {
+  const r = await netFetch(url, { headers: { 'User-Agent': UA, Accept: asText ? '*/*' : 'application/json' }, signal: AbortSignal.timeout(8000) }, { retries: 1 });
+  if (!r.ok) throw new Error(`${r.status} при запросе ${url}`);
+  return asText ? r.text() : r.json();
+}
+async function metaCached(key, ttlMs, fn) {
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.t < ttlMs) return hit.v;
+  const file = DIRS.root ? path.join(DIRS.root, 'meta-cache', key.replace(/[^\w.-]/g, '_') + '.json') : null;
+  let disk = null;
+  if (file) { try { disk = JSON.parse(await fsp.readFile(file, 'utf8')); } catch { /* кэша ещё нет */ } }
+  if (disk && !(Number.isFinite(disk.t) && 'v' in disk)) disk = null;
+  const refresh = () => {
+    if (metaInflight.has(key)) return metaInflight.get(key);
+    const p = (async () => {
+      const v = await fn();
+      cache.set(key, { t: Date.now(), v });
+      if (file) { try { await fsp.mkdir(path.dirname(file), { recursive: true }); await fsp.writeFile(file, JSON.stringify({ t: Date.now(), v })); } catch { /* кэш на диске необязателен */ } }
+      return v;
+    })().finally(() => metaInflight.delete(key));
+    metaInflight.set(key, p);
+    return p;
+  };
+  if (disk) {
+    const age = Date.now() - disk.t;
+    if (age < ttlMs) { cache.set(key, { t: disk.t, v: disk.v }); return disk.v; }
+    if (age < META_STALE_MAX) {
+      cache.set(key, { t: Date.now() - ttlMs + 60000, v: disk.v });   // минуту не дёргаем сеть повторно
+      refresh().catch(() => { /* останемся на прежних данных */ });
+      return disk.v;
+    }
+    try { return await refresh(); } catch { return disk.v; }
+  }
+  return refresh();
+}
+
 async function getManifest() {
-  if (manifestCache && Date.now() - manifestCache.t < 10 * 60 * 1000) return manifestCache.data;
-  const data = await fetchJson(URLS.manifest);
-  manifestCache = { t: Date.now(), data };
-  return data;
+  return metaCached('manifest', 30 * 60 * 1000, () => metaFetch(URLS.manifest));
 }
 
 async function listVersions() {
@@ -712,7 +751,7 @@ async function cached(key, ttlMs, fn) {
 
 async function fabricLikeFor(mc, loader) {
   let list;
-  try { list = await fetchJson(FABRIC_META[loader] + encodeURIComponent(mc)); } catch { return null; }
+  try { list = await metaCached(`${loader}:${mc}`, 60 * 60 * 1000, () => metaFetch(FABRIC_META[loader] + encodeURIComponent(mc))); } catch { return undefined; }   // undefined: сеть не ответила (не путать с «не поддерживается»)
   if (!Array.isArray(list) || !list.length) return null;
   const versions = list.map(x => x.loader.version);
   const stable = list.find(x => x.loader.stable !== false && !/-/.test(x.loader.version));
@@ -720,10 +759,10 @@ async function fabricLikeFor(mc, loader) {
 }
 
 async function forgeMeta() {
-  return cached('forge-meta', 10 * 60 * 1000, async () => {
+  return metaCached('forge-meta', 30 * 60 * 1000, async () => {
     const [promos, xml] = await Promise.all([
-      fetchJson('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json').then(j => j.promos || {}).catch(() => ({})),
-      fetchText('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml').catch(() => '')
+      metaFetch('https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json').then(j => j.promos || {}),
+      metaFetch('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml', true)
     ]);
     return { promos, all: [...xml.matchAll(/<version>([^<]+)<\/version>/g)].map(m => m[1]) };
   });
@@ -752,7 +791,7 @@ async function neoforgeFor(mc) {
   const m = /^1\.(\d+)(?:\.(\d+))?$/.exec(mc);
   if (!m || +m[1] < 20 || (+m[1] === 20 && +(m[2] || 0) < 2)) return null;
   const prefix = `${m[1]}.${m[2] || 0}.`;
-  const data = await cached('neoforge-meta', 10 * 60 * 1000, () => fetchJson('https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge'));
+  const data = await metaCached('neoforge-meta', 30 * 60 * 1000, () => metaFetch('https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge'));
   const cands = (data.versions || []).filter(x => x.startsWith(prefix));
   if (!cands.length) return null;
   const sorted = [...cands].sort(compareVer).reverse();
@@ -763,18 +802,31 @@ async function neoforgeFor(mc) {
 /* Что реально существует под эту версию Minecraft: {fabric:{recommended,latest,versions}, ...}. Недоступные загрузчики не попадают в ответ. */
 async function loaderOptions(mc) {
   if (!mc) throw new Error('Не указана версия Minecraft');
-  return cached('lo:' + mc, 10 * 60 * 1000, async () => {
-    const [fabric, quilt, forge, neoforge] = await Promise.all([
-      fabricLikeFor(mc, 'fabric'), fabricLikeFor(mc, 'quilt'),
-      forgeFor(mc).catch(() => null), neoforgeFor(mc).catch(() => null)
-    ]);
-    const out = {};
-    if (fabric) out.fabric = fabric;
-    if (quilt) out.quilt = quilt;
-    if (forge) out.forge = forge;
-    if (neoforge) out.neoforge = neoforge;
-    return out;
-  });
+  const hit = cache.get('lo:' + mc);
+  if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.v;
+  let failed = false;
+  const soft = p => p.catch(() => { failed = true; return null; });
+  const [fabric, quilt, forge, neoforge] = await Promise.all([
+    fabricLikeFor(mc, 'fabric'), fabricLikeFor(mc, 'quilt'), soft(forgeFor(mc)), soft(neoforgeFor(mc))
+  ]);
+  if (fabric === undefined || quilt === undefined) failed = true;
+  const out = {};
+  if (fabric) out.fabric = fabric;
+  if (quilt) out.quilt = quilt;
+  if (forge) out.forge = forge;
+  if (neoforge) out.neoforge = neoforge;
+  if (!failed) cache.set('lo:' + mc, { t: Date.now(), v: out });   // неполный ответ (какой-то сервер не ответил) не запоминаем
+  return out;
+}
+
+/* Прогрев при запуске лаунчера: к моменту открытия «Создать экземпляр» всё уже лежит в кэше */
+async function prewarm() {
+  try {
+    const m = await getManifest();
+    const latest = (m.latest && m.latest.release) || (m.versions.find(v => v.type === 'release') || {}).id;
+    await Promise.allSettled([forgeMeta(), metaCached('neoforge-meta', 30 * 60 * 1000, () => metaFetch('https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge'))]);
+    if (latest) await loaderOptions(latest).catch(() => {});
+  } catch { /* нет сети: список подгрузится при открытии окна */ }
 }
 
 async function installFabricLike(mc, loader, wanted) {
@@ -2158,7 +2210,7 @@ async function cfRequest(pathname, { params, body } = {}) {
   const key = cfKeyProvider();
   if (!key) throw new Error('CurseForge недоступен: в приложение не встроен API-ключ');
   const url = CF.base + pathname + (params ? '?' + new URLSearchParams(params) : '');
-  const r = await fetch(url, {
+  const r = await netFetch(url, {
     method: body ? 'POST' : 'GET',
     headers: { 'x-api-key': key, Accept: 'application/json', 'User-Agent': UA, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined
@@ -2436,7 +2488,7 @@ async function installPackAny(opts, report, onLog, onFile) {
    ============================================================ */
 
 async function modrinthPost(pathname, body) {
-  const r = await fetch(URLS.modrinth + pathname, {
+  const r = await netFetch(URLS.modrinth + pathname, {
     method: 'POST', headers: { 'User-Agent': UA, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify(body)
   });
   if (!r.ok) throw new Error(`Modrinth ответил ${r.status}`);
@@ -3105,7 +3157,7 @@ module.exports = {
   installModFile, installResource, installResourceFile, listResources,
   init, DIRS, OS, ARCH, LOADERS, startJob, cancelJob, CANCELLED, setIgnoredIssues, optifineList, optifineInfo, installOptifine,
   listVersions, listInstances, listInstancesLive, getInstance, createInstance, deleteInstance,
-  loaderOptions, changeLoader, sysInfo, recommendRam, effectiveRam, maxRam, watchInstances, ensureAuthlib,
+  loaderOptions, prewarm, changeLoader, sysInfo, recommendRam, effectiveRam, maxRam, watchInstances, ensureAuthlib,
   launch, isRunning, anyRunning, installMod, listMods, toggleMod, removeMod, instDir, updateInstance, listScreenshots, setIconFile, clearIcon, setBgFile, clearBg, backgroundFor, installMrpack, packVersions, installMods, checkMods, setCurseKeyProvider, hasCurseKey, javaStatus, javaUpdate, javaCatalog, javaInstall, javaRemove, cfSearch, cfCategories, cfDetails, cfFiles, cfPackVersions, installCfMod, installCfPack, installPackAny,
   // для тестов
   _t: { cfFingerprint, dedupeMods, resolvePackSource, uniqueInstanceId, readCfPack, cfCard, cfFileUrl, cfPickFile, readMrpack, packDest, download, compareVer, forgeFor, neoforgeFor, fabricLikeFor, clampRam, countMods, lineFeeder, decodeBytes, ruleOk, mavenPath, resolveLibs, readVersion, buildCommand, expandArgs, sub, loadersFor, slugify, installFabricLike, resolveForgeLike }

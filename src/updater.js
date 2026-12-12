@@ -15,6 +15,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { Readable } = require('stream');
+const { netFetch } = require('./netfetch');
 
 const UA = 'MatrixL-Updater';
 const MB = 1024 * 1024;
@@ -47,7 +48,7 @@ function set(patch) { Object.assign(st, patch); hooks.emit({ ...st }); }
 const view = () => ({ ...st });
 
 async function api(url) {
-  const r = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'application/vnd.github+json' } });
+  const r = await netFetch(url, { headers: { 'User-Agent': UA, Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000) });
   if (r.status === 404) throw new Error('На GitHub пока нет ни одного релиза');
   if (r.status === 403 || r.status === 429) throw new Error('GitHub временно ограничил запросы, попробуйте через несколько минут');
   if (!r.ok) throw new Error('GitHub вернул ошибку ' + r.status);

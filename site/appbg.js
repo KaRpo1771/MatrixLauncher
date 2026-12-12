@@ -59,7 +59,7 @@
       box.appendChild(shade);
       paintBgOpts();
       videoVolume();
-      if (S.video && !S.gameOn && !document.hidden) startVideo();
+      if (S.video && !S.gameOn && !S.lbOpen && !document.hidden) startVideo();
     }
     paintCard();
   }
@@ -82,8 +82,10 @@
   function syncVideo() {
     const v = S.video;
     if (!v) return;
-    if (document.hidden || S.gameOn) v.pause(); else startVideo();
+    if (document.hidden || S.gameOn || S.lbOpen) v.pause(); else startVideo();
   }
+  // окно просмотра картинок и видео открыто: фоновое видео не декодируем
+  document.addEventListener('lightbox-state', e => { S.lbOpen = !!(e.detail && e.detail.open); syncVideo(); });
   // звук видео: ползунок в настройках (0 = без звука); квадрат, чтобы ползунок ощущался ровнее
   function videoVolume() {
     const v = S.video;

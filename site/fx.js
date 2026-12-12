@@ -129,7 +129,7 @@
     const e = embers;
     if (!e.cv || !e.cv.isConnected) { e.run = false; e.cv = null; return; }
     requestAnimationFrame(loop);
-    if (document.hidden || reduce.matches) { e.last = ts; return; }
+    if (document.hidden || reduce.matches || document.documentElement.classList.contains('lb-open')) { e.last = ts; return; }
     const dt = Math.min((ts - e.last) / 1000 || 0, .05); e.last = ts;
     const c = e.ctx; c.clearRect(0, 0, e.w, e.h);
     for (let i = 0; i < e.list.length; i++) {

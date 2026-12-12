@@ -113,8 +113,10 @@ function applyPresence() {
   const o = activity.resolveOpts(accounts.getSettings());
   const lang = activity.langOf(presence.lang), P = PRES[lang];
   const start = o.showTimer ? startedAt : 0;
-  if (presence.playing.size) {
-    const g = [...presence.playing.values()].pop();
+  // пока окно Minecraft не появилось, в Discord остаётся «Запуск игры», а не «Главное меню»
+  const inGame = [...presence.playing.values()].filter(e => e.ready);
+  if (inGame.length) {
+    const g = inGame.pop();
     const d = g.live ? activity.describe(g.live, g.inst, o, Date.now(), lang) : { details: P.playing(g.mc, g.inst && g.inst.loader && g.inst.loader !== 'vanilla' ? LD_NAME[g.inst.loader] : ''), state: g.stateFor(lang) };
     rpc.set({ details: d.details, state: d.state || g.stateFor(lang), start: o.showTimer ? g.start : 0, largeText: d.largeText, party: d.party,
       serverIcon: d.iconHost ? serverping.iconUrl(d.iconHost) : '', serverText: d.iconText });
@@ -496,7 +498,7 @@ function registerIpc() {
     try {
       const account = await accounts.accountForLaunch();
       const llog = new LaunchLog({ gameDir: core.instDir(id), info: { launcher: 'v' + app.getVersion(), name: inst.name, mc: inst.mc, loader: inst.loader, loaderVersion: inst.loaderVersion } });
-      let exited = false;
+      let exited = false, readyNow = false, launched = false;
       const live = { mode: 'menu', host: '', world: null, afk: false, titleMode: null };
       const startedAtMs = Date.now();
       // сведения о сервере (название из списка серверов игры, число игроков онлайн): обновляются раз в минуту
@@ -524,7 +526,7 @@ function registerIpc() {
         line => { llog.push(line); send('game-log', { id, line }); if (activity.parseLogLine(line, live, account.name)) { refresh(); if (live.event) { const t = setTimeout(refresh, live.event.until - Date.now() + 500); if (t.unref) t.unref(); } } },
         code => {
           if (exited) return; exited = true; clearInterval(poll);
-          presence.playing.delete(id); gameMin.delete(id); applyPresence();
+          presence.playing.delete(id); presence.launching.delete(launchKey); gameMin.delete(id); applyPresence();
           let crash = null;
           try { crash = llog.finish(code); } catch { /* журнал не должен мешать закрытию */ }
           if (crash) lastCrash = { ...crash, id };
@@ -538,7 +540,14 @@ function registerIpc() {
             send('game-crash', { id, name: inst.name, mc: inst.mc, loader: inst.loader, code, text: crash.text, summary: crash.summary, hasFile: !!(crash.crashFile || crash.logFile) });
           }
         },
-        () => { send('game-window', { id }); if (hideOnLaunchOn()) { gameMin.set(id, false); hideLauncher(); } },   // окно Minecraft появилось
+        () => {
+          // окно Minecraft появилось: теперь в Discord «Играет», таймер игры идёт с этого момента
+          readyNow = true;
+          presence.launching.delete(launchKey);
+          const pe = presence.playing.get(id);
+          if (pe) { pe.ready = true; pe.start = Date.now(); }
+          applyPresence();
+          send('game-window', { id }); if (hideOnLaunchOn()) { gameMin.set(id, false); hideLauncher(); } },   // окно Minecraft появилось
         null,
         w => {   // заголовок окна и бездействие игрока (только Windows)
           if ('afk' in w) live.afk = !!w.afk;
@@ -551,13 +560,19 @@ function registerIpc() {
           refresh();
         }).catch(e => { clearInterval(poll); try { llog.finish(0); } catch { /* не критично */ } throw e; });   // при включённом «скрывать при запуске» лаунчер остаётся скрытым, пока игра не закроется полностью
       // в профиле Discord: во что играет и сколько
+      launched = true;
       const liveInst = core.listInstancesLive().find(x => x.id === id) || inst;
-      presence.playing.set(id, { name: inst.name, mc: inst.mc, start: Date.now(), live, inst: { name: inst.name, mc: inst.mc, loader: inst.loader, modCount: liveInst.modCount || 0 },
+      if (exited) return res;   // игра уже закрылась, пока шёл запуск: статус не возвращаем
+      presence.playing.set(id, { name: inst.name, mc: inst.mc, start: Date.now(), ready: readyNow, live, inst: { name: inst.name, mc: inst.mc, loader: inst.loader, modCount: liveInst.modCount || 0 },
         stateFor: lang => `${inst.name} · ${LD_NAME[inst.loader] || inst.loader}${liveInst.modCount ? ` · ${PRES[lang].mods(liveInst.modCount)}` : ''}` });
       applyPresence();
       send('progress', { key: 'launch:' + id, text: 'Запуск игры…', pct: 1 });
       return res;
-    } finally { release(); presence.launching.delete(launchKey); applyPresence(); }
+    } finally {
+      release();
+      // если игра не стартовала (ошибка), «Запуск» убираем сразу; иначе он держится до появления окна или выхода игры
+      if (!launched) { presence.launching.delete(launchKey); applyPresence(); }
+    }
   });
   /* показать в проводнике файл отчёта (или журнала) последнего падения: путь берётся только из памяти, не из окна */
   handle('crash:reveal', () => {
@@ -767,6 +782,7 @@ app.whenReady().then(() => {
   core.setCurseKeyProvider(() => CURSEFORGE_KEY);   // ключ CurseForge встроен в приложение
   registerIpc();
   configureDiscord();
+  setTimeout(() => core.prewarm(), 1500);   // списки версий и загрузчиков заранее, чтобы «Создать экземпляр» открывалось сразу
 
   updater.init({
     current: () => app.getVersion(),

@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { netFetch } = require('./netfetch');
 
 const UA = 'MatrixL-Launcher/1.1';
 let FILE = null;
@@ -135,7 +136,7 @@ function addOffline(name) {
 /* ---------- Ely.by (Yggdrasil-совместимый сервер) ---------- */
 const ELY = 'https://authserver.ely.by/auth';
 async function elyPost(endpoint, body) {
-  const r = await fetch(ELY + endpoint, {
+  const r = await netFetch(ELY + endpoint, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': UA }, body: JSON.stringify(body)
   });
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
@@ -173,11 +174,11 @@ const MS = 'https://login.microsoftonline.com/consumers/oauth2/v2.0';
 const SCOPE = 'XboxLive.signin offline_access';
 
 async function postForm(url, data) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(data) });
+  const r = await netFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(data) });
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
 async function postJson(url, body) {
-  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+  const r = await netFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
   return { ok: r.ok, status: r.status, json: await r.json().catch(() => ({})) };
 }
 const XSTS_ERRORS = {
@@ -200,7 +201,7 @@ async function xboxChain(msAccessToken) {
   const uhs = xsts.json.DisplayClaims.xui[0].uhs;
   const mc = await postJson('https://api.minecraftservices.com/authentication/login_with_xbox', { identityToken: `XBL3.0 x=${uhs};${xsts.json.Token}` });
   if (!mc.ok) throw new Error('Minecraft Services отклонил вход (' + mc.status + '). Скорее всего, приложение Azure ещё не одобрено Mojang (форма aka.ms/AppRegInfo).');
-  const pr = await fetch('https://api.minecraftservices.com/minecraft/profile', { headers: { Authorization: 'Bearer ' + mc.json.access_token } });
+  const pr = await netFetch('https://api.minecraftservices.com/minecraft/profile', { headers: { Authorization: 'Bearer ' + mc.json.access_token } });
   if (pr.status === 404) throw new Error('На этом аккаунте Microsoft нет Minecraft: Java Edition.');
   if (!pr.ok) throw new Error('Не удалось получить профиль Minecraft (' + pr.status + ')');
   return { mcToken: mc.json.access_token, profile: await pr.json() };
@@ -316,7 +317,7 @@ async function fetchTexture(url) {
   let u; try { u = new URL(url); } catch { return null; }
   if (!(u.hostname === 'textures.minecraft.net' || u.hostname === 'ely.by' || u.hostname.endsWith('.ely.by'))) return null;
   if (texMem.has(url)) return texMem.get(url);
-  const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10000) }).catch(() => null);
+  const r = await netFetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10000) }).catch(() => null);
   if (!r || !r.ok) return null;
   const buf = Buffer.from(await r.arrayBuffer());
   if (buf.length > 512 * 1024 || !isPng(buf)) return null;
@@ -330,13 +331,13 @@ async function fetchTexture(url) {
 async function publicTextures(acc) {
   const empty = { skin: null, slim: false, cape: null };
   if (acc.type === 'ely') {
-    const r = await fetch('https://skinsystem.ely.by/textures/' + encodeURIComponent(acc.name), { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10000) });
+    const r = await netFetch('https://skinsystem.ely.by/textures/' + encodeURIComponent(acc.name), { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10000) });
     if (r.status === 404 || r.status === 204) return empty;
     if (!r.ok) throw new Error('Ely.by: не удалось получить скин (' + r.status + ')');
     const j = await r.json().catch(() => ({}));
     return { skin: j.SKIN && j.SKIN.url, slim: !!(j.SKIN && j.SKIN.metadata && j.SKIN.metadata.model === 'slim'), cape: j.CAPE && j.CAPE.url };
   }
-  const r = await fetch('https://sessionserver.mojang.com/session/minecraft/profile/' + String(acc.uuid).replace(/-/g, ''), { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10000) });
+  const r = await netFetch('https://sessionserver.mojang.com/session/minecraft/profile/' + String(acc.uuid).replace(/-/g, ''), { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(10000) });
   if (r.status === 404 || r.status === 204) return empty;
   if (r.status === 429) throw new Error('Слишком много запросов к Mojang, подождите минуту');
   if (!r.ok) throw new Error('Не удалось получить скин (' + r.status + ')');
@@ -401,7 +402,7 @@ function mcError(status, j) {
 }
 async function mcApi(id, method, pathname, { json, form } = {}) {
   let s = await msSession(id);
-  const go = () => fetch(MCAPI + pathname, {
+  const go = () => netFetch(MCAPI + pathname, {
     method, body: json ? JSON.stringify(json) : form,
     headers: { Authorization: 'Bearer ' + s.token, Accept: 'application/json', 'User-Agent': UA, ...(json ? { 'Content-Type': 'application/json' } : {}) },
     signal: AbortSignal.timeout(15000)

@@ -1459,24 +1459,54 @@ function ensureLightbox(){
     <button class="lb-btn lb-next" type="button" aria-label="Следующее">›</button>`;
   document.body.appendChild(lightbox);
   lightbox.querySelector(".lb-close").addEventListener("click", ()=> lightbox.close());
-  lightbox.addEventListener("close", ()=>{ const v = lightbox.querySelector(".lb-video"); v.pause(); v.removeAttribute("src"); v.load(); lbClearEmbed(); });
+  lightbox.addEventListener("close", ()=>{
+    lbReleaseMedia();
+    lbImages = [];
+    document.documentElement.classList.remove("lb-open");
+    document.dispatchEvent(new CustomEvent("lightbox-state", {detail:{open:false}}));
+  });
   lightbox.querySelector(".lb-ext").addEventListener("click", ()=>{ const g = lbImages[lbIndex]; if(g && g.url) window.open(g.url, "_blank", "noopener"); });
-  lightbox.querySelector(".lb-prev").addEventListener("click", ()=> lbShow(lbIndex - 1));
-  lightbox.querySelector(".lb-next").addEventListener("click", ()=> lbShow(lbIndex + 1));
+  lightbox.querySelector(".lb-prev").addEventListener("click", ()=> lbShow(lbIndex - 1, -1));
+  lightbox.querySelector(".lb-next").addEventListener("click", ()=> lbShow(lbIndex + 1, 1));
+  /* колесо мыши листает картинки: накапливаем прокрутку (тачпад шлёт мелкие шаги) и не чаще одного кадра за 260 мс */
+  let wheelAcc = 0, wheelAt = 0;
+  lightbox.addEventListener("wheel", e=>{
+    if(lbImages.length < 2) return;
+    if(e.target.closest && e.target.closest(".lb-video")) return;   // над видеофайлом колесо оставляем плееру
+    e.preventDefault();
+    const now = performance.now();
+    if(now - wheelAt < 260){ wheelAcc = 0; return; }
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    wheelAcc += e.deltaMode === 1 ? d * 40 : d;
+    if(Math.abs(wheelAcc) < 30) return;
+    const dir = wheelAcc > 0 ? 1 : -1;
+    wheelAcc = 0; wheelAt = now;
+    lbShow(lbIndex + dir, dir);
+  }, {passive:false});
   lightbox.addEventListener("click", e=>{ if(e.target === lightbox) lightbox.close(); });
   lightbox.addEventListener("keydown", e=>{
-    if(e.key === "ArrowLeft") lbShow(lbIndex - 1);
-    if(e.key === "ArrowRight") lbShow(lbIndex + 1);
+    if(e.key === "ArrowLeft") lbShow(lbIndex - 1, -1);
+    if(e.key === "ArrowRight") lbShow(lbIndex + 1, 1);
   });
   return lightbox;
+}
+/* Полностью освобождаем показанное: у <video> одного removeAttribute("src") мало, пока не вызван load(), декодер и буферы
+   остаются в памяти. У <img> без сброса src остаётся декодированная копия большой картинки. Из-за этого после просмотра
+   многих роликов и картинок лаунчер начинал лагать. */
+function lbReleaseMedia(){
+  if(!lightbox) return;
+  const v = lightbox.querySelector(".lb-video"), img = lightbox.querySelector("img.lb-img");
+  try{ v.pause(); v.removeAttribute("src"); v.load(); }catch(e){}
+  img.removeAttribute("src");
+  lbClearEmbed();
 }
 /* ролик встроен в окно просмотра: iframe убираем при переключении и закрытии, чтобы звук не продолжал играть */
 function lbClearEmbed(){
   lbToken++;
   if(!lightbox) return;
   const box = lightbox.querySelector(".lb-embed");
-  const f = box.querySelector("iframe");
-  if(f){ f.src = "about:blank"; f.remove(); }
+  box.querySelectorAll("iframe").forEach(f=>{ f.src = "about:blank"; f.remove(); });
+  box.textContent = "";
   box.hidden = true;
 }
 async function embedSrc(url){
@@ -1488,18 +1518,17 @@ async function embedSrc(url){
   }catch(e){}
   return url;
 }
-function lbShow(i){
+function lbShow(i, dir){
   if(!lbImages.length) return;
   lbIndex = (i + lbImages.length) % lbImages.length;
   const g = lbImages[lbIndex];
   const img = lightbox.querySelector("img.lb-img"), vid = lightbox.querySelector(".lb-video");
   const box = lightbox.querySelector(".lb-embed"), ext = lightbox.querySelector(".lb-ext");
-  vid.pause();
-  lbClearEmbed();
+  lbReleaseMedia();
   ext.hidden = true;
   if(g.embed){
-    img.hidden = true; img.removeAttribute("src");
-    vid.hidden = true; vid.removeAttribute("src");
+    img.hidden = true;
+    vid.hidden = true;
     const f = document.createElement("iframe");
     f.title = g.title || "Видео";
     f.allow = "autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write";
@@ -1513,10 +1542,10 @@ function lbShow(i){
     box.hidden = false;
     ext.hidden = false;      // запасной путь: если площадка не даёт показать ролик внутри лаунчера
   }else if(g.video === "file"){
-    img.hidden = true; img.removeAttribute("src");
-    vid.hidden = false; vid.src = g.url;
+    img.hidden = true;
+    vid.hidden = false; vid.preload = "metadata"; vid.src = g.url;
   }else{
-    vid.hidden = true; vid.removeAttribute("src");
+    vid.hidden = true;
     img.hidden = false;
     img.referrerPolicy = "no-referrer";
     img.src = g.url;
@@ -1527,11 +1556,22 @@ function lbShow(i){
   const multi = lbImages.length > 1;
   lightbox.querySelector(".lb-prev").hidden = !multi;
   lightbox.querySelector(".lb-next").hidden = !multi;
+  // плавная смена кадра: новый слайд въезжает со стороны, куда листаем
+  if(dir && lightbox.open && !matchMedia("(prefers-reduced-motion: reduce)").matches){
+    const fig = lightbox.querySelector(".lb-fig");
+    if(fig._lbAnim) fig._lbAnim.cancel();
+    fig._lbAnim = fig.animate(
+      [{opacity:0, transform:`translateX(${dir * 70}px)`}, {opacity:1, transform:"translateX(0)"}],
+      {duration:280, easing:"cubic-bezier(.2,.8,.2,1)"});
+  }
 }
 function openLightbox(images, index){
   ensureLightbox();
   lbImages = images;
   lightbox.showModal();
+  // под окном просмотра фон и эффекты ставятся на паузу, чтобы они не мешали видео
+  document.documentElement.classList.add("lb-open");
+  document.dispatchEvent(new CustomEvent("lightbox-state", {detail:{open:true}}));
   lbShow(index);
 }
 /* ---------- картинки и видео из длинного описания проекта ----------
@@ -1727,6 +1767,31 @@ function looksLikeScreenshot(sz){
   return true;
 }
 
+/* Колесо мыши листает ленту картинок по горизонтали, с плавным разгоном и торможением.
+   У краёв ленты прокрутка отдаётся странице, чтобы окно не «залипало». */
+function smoothWheelX(el){
+  let target = 0, raf = 0;
+  const max = ()=> el.scrollWidth - el.clientWidth;
+  const step = ()=>{
+    const diff = target - el.scrollLeft;
+    if(Math.abs(diff) < 0.5){ el.scrollLeft = target; raf = 0; return; }
+    el.scrollLeft += diff * 0.18;
+    raf = requestAnimationFrame(step);
+  };
+  el.addEventListener("wheel", e=>{
+    if(max() <= 1 || e.ctrlKey) return;
+    if(Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;   // горизонтальный жест тачпада браузер и так выполняет сам
+    const d = (e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY) * 1.4;
+    const base = raf ? target : el.scrollLeft;
+    if((d < 0 && base <= 0) || (d > 0 && base >= max() - 1)) return;
+    e.preventDefault();
+    target = Math.max(0, Math.min(max(), base + d));
+    if(!raf) raf = requestAnimationFrame(step);
+  }, {passive:false});
+  // перетаскивание и клавиши не должны спорить с анимацией
+  el.addEventListener("pointerdown", ()=>{ if(raf){ cancelAnimationFrame(raf); raf = 0; } });
+}
+
 function renderModalGallery(images, body){
   const box = $("mGallery");
   if(!box) return;
@@ -1739,6 +1804,7 @@ function renderModalGallery(images, body){
   const h = document.createElement("h4");
   const strip = document.createElement("div");
   strip.className = "gallery-strip";
+  smoothWheelX(strip);
   wrap.append(h, strip);
   box.appendChild(wrap);
 
