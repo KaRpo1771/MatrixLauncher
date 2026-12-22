@@ -1237,7 +1237,7 @@ function buildCommand({ v, libs, jar, javaExe, inst, account, gameDir, nativesDi
   return { cmd: javaExe, args: [...mem, ...jvm, v.mainClass, ...game] };
 }
 
-async function launch(inst, account, report, onLog, onExit, onReady, onMinimize, onWatch) {
+async function launch(inst, account, report, onLog, onExit, onReady, onMinimize, onWatch, onLoaded) {
   if (running.has(inst.id)) throw new Error('Эта установка уже запущена');
   const g = await ensureGame(inst.versionId, report, { verify: false });
   const gameDir = instDir(inst.id);
@@ -1315,7 +1315,13 @@ if([MMW]::Idle() -ge 120){$a='1'}else{$a='0'};if($a -ne $la){$la=$a;[Console]::O
   const finishPlay = () => { if (played) return; played = true; if (readyAt) recordPlay(inst.id, Date.now() - readyAt); };
   const markReady = () => { if (ready) return; ready = true; readyAt = Date.now(); stopWatch(); if (onReady) { try { onReady(); } catch { /* не критично */ } } startMinWatch(); };
   const READY_RE = /Backend library: LWJGL|Reloading ResourceManager|OpenAL initialized|Sound engine started|Created: \d+x\d+/i;
-  const logLine = l => { onLog(l); if (!ready && READY_RE.test(l)) markReady(); };
+  /* «Игра загрузилась»: звуковой движок стартует в конце загрузки ресурсов, уже после модов.
+     Если звук не запустился или строки нет (очень старые версии), срабатывает таймер. */
+  const LOADED_RE = /Sound engine started|Error starting SoundSystem|Turning off sounds/i;
+  let loaded = false, loadedFallback = null;
+  const markLoaded = () => { if (loaded) return; loaded = true; clearTimeout(loadedFallback); if (onLoaded) { try { onLoaded(); } catch { /* не критично */ } } };
+  loadedFallback = setTimeout(markLoaded, 15 * 60 * 1000);
+  const logLine = l => { onLog(l); if (!ready && READY_RE.test(l)) markReady(); if (!loaded && LOADED_RE.test(l)) markLoaded(); };
   if (OS === 'windows' && child.pid) {
     const script = `$ErrorActionPreference='SilentlyContinue';for($i=0;$i -lt 1500;$i++){$p=Get-Process -Id ${child.pid | 0};if(-not $p){break};if($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle){'READY';break};Start-Sleep -Milliseconds 250}`;
     try {
@@ -1329,8 +1335,8 @@ if([MMW]::Idle() -ge 120){$a='1'}else{$a='0'};if($a -ne $la){$la=$a;[Console]::O
   const out = lineFeeder(logLine), err = lineFeeder(logLine);
   child.stdout.on('data', out.push);
   child.stderr.on('data', err.push);
-  child.on('error', e => { stopWatch(); stopMin(); finishPlay(); running.delete(inst.id); onLog('Ошибка запуска: ' + e.message); onExit(-1); });
-  child.on('close', code => { stopWatch(); stopMin(); finishPlay(); out.flush(); err.flush(); running.delete(inst.id); onExit(code); });
+  child.on('error', e => { clearTimeout(loadedFallback); stopWatch(); stopMin(); finishPlay(); running.delete(inst.id); onLog('Ошибка запуска: ' + e.message); onExit(-1); });
+  child.on('close', code => { clearTimeout(loadedFallback); stopWatch(); stopMin(); finishPlay(); out.flush(); err.flush(); running.delete(inst.id); onExit(code); });
   return { pid: child.pid };
 }
 function isRunning(id) { return running.has(id); }

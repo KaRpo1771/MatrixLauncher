@@ -495,10 +495,11 @@ function registerIpc() {
     const launchKey = ++taskSeq;
     presence.launching.set(launchKey, { name: inst.name, ver: `${inst.loader && inst.loader !== 'vanilla' ? (LD_NAME[inst.loader] || inst.loader) : 'Minecraft'} ${inst.mc}`, start: Date.now() });
     applyPresence();
+    let launched = false;   // объявлено до try: читается в finally
     try {
       const account = await accounts.accountForLaunch();
       const llog = new LaunchLog({ gameDir: core.instDir(id), info: { launcher: 'v' + app.getVersion(), name: inst.name, mc: inst.mc, loader: inst.loader, loaderVersion: inst.loaderVersion } });
-      let exited = false, readyNow = false, launched = false;
+      let exited = false, loadedNow = false;
       const live = { mode: 'menu', host: '', world: null, afk: false, titleMode: null };
       const startedAtMs = Date.now();
       // сведения о сервере (название из списка серверов игры, число игроков онлайн): обновляются раз в минуту
@@ -541,12 +542,6 @@ function registerIpc() {
           }
         },
         () => {
-          // окно Minecraft появилось: теперь в Discord «Играет», таймер игры идёт с этого момента
-          readyNow = true;
-          presence.launching.delete(launchKey);
-          const pe = presence.playing.get(id);
-          if (pe) { pe.ready = true; pe.start = Date.now(); }
-          applyPresence();
           send('game-window', { id }); if (hideOnLaunchOn()) { gameMin.set(id, false); hideLauncher(); } },   // окно Minecraft появилось
         null,
         w => {   // заголовок окна и бездействие игрока (только Windows)
@@ -558,12 +553,21 @@ function registerIpc() {
             else if (!m && live.titleMode && live.mode !== 'menu' && /^Minecraft/i.test(w.title)) { live.mode = 'menu'; live.host = ''; live.world = null; }
           }
           refresh();
+        },
+        () => {
+          // игра догрузилась до главного меню (окно с загрузкой модов появляется гораздо раньше):
+          // только теперь в Discord «Играет», таймер игры идёт с этого момента
+          loadedNow = true;
+          presence.launching.delete(launchKey);
+          const pe = presence.playing.get(id);
+          if (pe) { pe.ready = true; pe.start = Date.now(); }
+          applyPresence();
         }).catch(e => { clearInterval(poll); try { llog.finish(0); } catch { /* не критично */ } throw e; });   // при включённом «скрывать при запуске» лаунчер остаётся скрытым, пока игра не закроется полностью
       // в профиле Discord: во что играет и сколько
       launched = true;
       const liveInst = core.listInstancesLive().find(x => x.id === id) || inst;
       if (exited) return res;   // игра уже закрылась, пока шёл запуск: статус не возвращаем
-      presence.playing.set(id, { name: inst.name, mc: inst.mc, start: Date.now(), ready: readyNow, live, inst: { name: inst.name, mc: inst.mc, loader: inst.loader, modCount: liveInst.modCount || 0 },
+      presence.playing.set(id, { name: inst.name, mc: inst.mc, start: Date.now(), ready: loadedNow, live, inst: { name: inst.name, mc: inst.mc, loader: inst.loader, modCount: liveInst.modCount || 0 },
         stateFor: lang => `${inst.name} · ${LD_NAME[inst.loader] || inst.loader}${liveInst.modCount ? ` · ${PRES[lang].mods(liveInst.modCount)}` : ''}` });
       applyPresence();
       send('progress', { key: 'launch:' + id, text: 'Запуск игры…', pct: 1 });
